@@ -7,7 +7,7 @@ fi
 tool_root=${tool_root:-${XDG_DATA_HOME:-$HOME/.local/share}/uv/tools}
 vibe_python="$tool_root/mistral-vibe/bin/python"
 if [ ! -x "$vibe_python" ]; then
-    printf '%s\n' 'Install Vibe with: uv tool install mistral-vibe==2.24.5' >&2
+    printf '%s\n' 'Install Vibe with: uv tool install mistral-vibe==3.2.7' >&2
     exit 1
 fi
 exec "$vibe_python" -I "$(dirname "$0")/vibe_session_model.py" "$@"
