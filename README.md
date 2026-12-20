@@ -31,6 +31,30 @@ If Mistral's classifier requires the Vibe agent loop to have run, that bypass is
 
 Verify empirically after a billing-period reset: note the Vibe Code budget percentage and the API usage figure, run several turns, and re-check. If Vibe moved and API did not, the carve-out applies.
 
+## Speech on the Vibe sign-in
+
+Two command helpers ride the Vibe platform credentials instead of a metered `MISTRAL_API_KEY`. Both drop the key from the environment before calling Mistral, so they bill like the ACP path rather than the API allowance. Field names and billing behaviour are the same caveat as above: verify against the Mistral console.
+
+- `vibe-transcribe INPUT OUTPUT MODEL [LANGUAGE]` — Voxtral transcription (`stt.provider: command`).
+- `vibe-tts INPUT OUTPUT [MODEL] [VOICE_ID]` — Voxtral speech synthesis (`tts.provider: <name>`).
+
+TTS configuration with a per-bot voice:
+
+```yaml
+tts:
+  provider: vibe_tts
+  providers:
+    vibe_tts:
+      type: command
+      command: 'vibe-tts {input_path} {output_path} {model} {voice}'
+      model: voxtral-mini-tts-3-0
+      voice: 01a0f6db-3084-701a-b61c-b6b755947e7f
+      voice_compatible: true
+      output_format: mp3
+```
+
+Voices available on the sign-in are the ten Mistral presets: `Paul` in six tones (Neutral, Happy, Sad, Excited, Confident, Frustrated), plus `James` and `Rob`. `Sheila` and `Margaret` are the only female voices, and only `voxtral-mini-tts-3`/`-3-0` accepts the four preset (`pvc`) voices — the older `voxtral-mini-tts-2603` rejects them and also mangles Czech pronunciation.
+
 ## Development
 
 This provider builds on Hermes's shared `ACPClient`. Run `PYTHONPATH=/path/to/hermes-agent python3 -m unittest discover -p 'test_*.py'` and `hermes plugins validate "$PWD" --install-deps`. Compatibility with Vibe is pinned because the subprocess shim uses its Python runtime internals.
