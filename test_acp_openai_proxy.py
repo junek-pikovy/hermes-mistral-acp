@@ -60,6 +60,68 @@ for line in sys.stdin:
     send(id=request['id'], result=result)
 '''
 CMD = [sys.executable, '-c', FAKE]
+FAKE_PLUGIN = r'''
+import json
+from types import SimpleNamespace as O
+
+calls = []
+BIN = '/pinned/claude'
+
+class RequestRejected(ValueError):
+    pass
+
+class ClaudeModelNotFound(RequestRejected):
+    status_code = 404
+
+class ClaudeCodeLoggedOut(RuntimeError):
+    status_code = 401
+
+def resolve_claude(command, env, probe=True):
+    return [BIN, *command[1:]]
+
+def obj(value):
+    if isinstance(value, dict):
+        return O(**{k: obj(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return [obj(v) for v in value]
+    return value
+
+class Stream:
+    def __init__(self, chunks):
+        self.chunks, self.closed = iter(chunks), False
+    def __iter__(self):
+        return self
+    def __next__(self):
+        return next(self.chunks)
+    def close(self):
+        self.closed = True
+
+class Client:
+    def __init__(self, timeout=None):
+        self.timeout = timeout
+        calls.append(self)
+        self.calls = []
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        model = kwargs['model']
+        if model == 'nope':
+            raise ClaudeModelNotFound("Model not found: 'nope'")
+        if model == 'signed-out':
+            raise ClaudeCodeLoggedOut("Claude Code isn't signed in")
+        user = kwargs['messages'][-1]
+        if isinstance(user.get('content'), list) and any(part['type'] == 'image_url' for part in user['content']):
+            colour = 'blue'
+        else:
+            colour = 'hello'
+        usage = {'prompt_tokens': 5, 'completion_tokens': 2, 'total_tokens': 7}
+        if kwargs.get('stream'):
+            return Stream([obj({'id': 'c', 'model': model, 'choices': [{'index': 0, 'delta': {'content': colour}, 'finish_reason': None}], 'usage': None}),
+                           obj({'id': 'c', 'model': model, 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}], 'usage': usage})])
+        return obj({'id': 'c', 'model': model, 'choices': [{'index': 0, 'finish_reason': 'stop',
+                      'message': {'role': 'assistant', 'content': colour}}], 'usage': usage})
+'''
+
 TOOLS = [{'type': 'function', 'function': {'name': 'f', 'parameters': {}}}]
 
 
@@ -94,6 +156,9 @@ class Vendor(BaseHTTPRequestHandler):
 class ProxyTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        directory = tempfile.mkdtemp()
+        (Path(directory) / 'directsdk.py').write_text(FAKE_PLUGIN)
+        cls.plugin = Path(directory)
         for target, name, value in (
             (proxy, 'WORKSPACE', Path(tempfile.gettempdir())),
             (proxy.Handler, 'token', 'tok'),
@@ -102,7 +167,8 @@ class ProxyTest(unittest.TestCase):
             cls.enterClassContext(patch.object(target, name, value))
         cls.enterClassContext(patch.object(proxy.Handler, 'backends', proxy.load_backends({
             'vibe': {'driver': 'vibe', 'command': CMD}, 'agent': {'driver': 'acp', 'command': CMD},
-            'chatgpt': {'driver': 'chatgpt', 'auth_command': ['echo', '{"access_token": "chatgpt-token"}']}})))
+            'chatgpt': {'driver': 'chatgpt', 'auth_command': ['echo', '{"access_token": "chatgpt-token"}']},
+            'claude': {'driver': 'claude', 'plugin': str(cls.plugin), 'command': '/pinned/claude'}})))
         cls.server = ThreadingHTTPServer(('127.0.0.1', 0), proxy.Handler)
         cls.vendor = ThreadingHTTPServer(('127.0.0.1', 0), Vendor)
         for server in (cls.server, cls.vendor):
@@ -178,6 +244,38 @@ class ProxyTest(unittest.TestCase):
         self.assertEqual((status, content, last['finish_reason']), (200, 'hello', 'stop'))
         self.assertEqual(usage[0]['total_tokens'], 7)
 
+    def test_agent_gets_images_as_acp_blocks(self):
+        picture = [{'type': 'text', 'text': 'colour?'}, {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AAAA'}}]
+        history = [{'role': 'user', 'content': 'hi'}, {'role': 'assistant', 'content': 'hello'}]
+        self.assertEqual(proxy.render_blocks([{'role': 'user', 'content': picture}]), [
+            {'type': 'text', 'text': 'colour?'}, {'type': 'image', 'data': 'AAAA', 'mimeType': 'image/png'}])
+        blocks = proxy.render_blocks(history + [{'role': 'user', 'content': picture}])
+        self.assertEqual([block['type'] for block in blocks], ['text', 'text', 'text', 'text', 'text', 'text', 'image'])
+        self.assertEqual(blocks[2]['text'], '\n\nAssistant:\n')
+        self.assertEqual(self.ask('agent', content=picture)[0], 200)
+        link = [{'type': 'image_url', 'image_url': {'url': 'https://x/y.png'}}]
+        status, text = self.ask('agent', content=link)
+        self.assertEqual(status, 400)
+        self.assertIn('base64', json.loads(text)['error']['message'])
+
+    def test_agent_model_variant_selects_thought_level(self):
+        client = proxy.AgentClient('google', CMD)
+        session = {'sessionId': 's', 'configOptions': [
+            {'id': 'model', 'category': 'model', 'currentValue': 'gemini-4-neon',
+             'options': [{'value': 'gemini-4-neon'}]},
+            {'id': 'thought_level', 'currentValue': 'high', 'options': [
+                {'value': 'low'}, {'value': 'medium'}, {'value': 'high'}, {'value': 'xhigh'}]},
+        ]}
+        calls = []
+
+        def request(method, params, **options):
+            calls.append((method, params))
+            return {'configOptions': [{'id': 'thought_level', 'currentValue': params['value']}]}
+
+        client._select_requested_model(session, request, 'gemini-4-neon-xhigh')
+        self.assertEqual(calls, [('session/set_config_option', {
+            'sessionId': 's', 'configId': 'thought_level', 'value': 'xhigh'})])
+
     def test_refused_requests(self):
         path = '/vibe/v1/chat/completions'
         valid = {'model': 'm2', 'messages': [{'role': 'user', 'content': 'hi'}]}
@@ -222,6 +320,42 @@ class ProxyTest(unittest.TestCase):
         self.assertEqual(json.loads(text)['auth'], 'Bearer chatgpt-token')
         self.assertEqual(self.post('/chatgpt/v1/audio/transcriptions', 'audio', token='wrong')[0], 401)
         self.assertEqual(self.post('/chatgpt/v1/chat/completions', '{}')[0], 404)
+
+    def test_claude_answer_stream_and_pinned_binary(self):
+        proxy.Handler.backends['claude'][0].transport = None
+        proxy.Handler.backends['claude'][0].client = None
+        status, text = self.ask('claude')
+        body = json.loads(text)
+        self.assertEqual((status, body['choices'][0]['message']['content']), (200, 'hello'))
+        self.assertEqual(body['usage']['total_tokens'], 7)
+        status, text = self.ask('claude', stream=True)
+        content, last, usage = self.chunks(text)
+        self.assertEqual((status, content, last['finish_reason']), (200, 'hello', 'stop'))
+        self.assertEqual(usage[0]['total_tokens'], 7)
+        client = proxy.Handler.backends['claude'][0].client
+        self.assertEqual(client.timeout, proxy.TIMEOUT)
+        self.assertEqual((client.calls[0]['model'], client.calls[0]['messages'][-1]['content']), ('m2', 'hi'))
+        self.assertEqual(proxy.Handler.backends['claude'][0].transport.resolve_claude(['claude', '--x'], {}), ['/pinned/claude', '--x'])
+
+    def test_claude_images_and_reasoning(self):
+        link = [{'type': 'text', 'text': 'colour?'}, {'type': 'image_url', 'image_url': {'url': 'https://x/y.png'}}]
+        status, text = self.ask('claude', content=link)
+        self.assertEqual(status, 400)
+        self.assertIn('base64', json.loads(text)['error']['message'])
+        picture = [{'type': 'text', 'text': 'colour?'}, {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AAAA'}}]
+        status, text = self.ask('claude', content=picture, reasoning_effort='low')
+        self.assertEqual((status, json.loads(text)['choices'][0]['message']['content']), (200, 'blue'))
+        call = proxy.Handler.backends['claude'][0].client.calls[-1]
+        self.assertEqual(call['extra_body'], {'reasoning': {'effort': 'low'}})
+        self.assertEqual(call['messages'][-1]['content'], picture)
+
+    def test_claude_failure_statuses(self):
+        for model, status in (('nope', 404), ('signed-out', 401)):
+            with self.subTest(model):
+                answer, text = self.ask('claude', model=model)
+                self.assertEqual(answer, status)
+                self.assertIn('error', json.loads(text))
+        self.assertEqual(self.post('/claude/v1/audio/speech', 'payload')[0], 404)
 
     def test_unknown_driver_stops_startup(self):
         with self.assertRaises(SystemExit):

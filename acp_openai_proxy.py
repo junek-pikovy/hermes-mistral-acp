@@ -7,6 +7,7 @@ from itertools import chain
 import json
 from pathlib import Path
 import subprocess
+import sys
 from threading import BoundedSemaphore
 from time import monotonic, time
 import tomllib
@@ -137,10 +138,39 @@ class AgentClient(AcpProcess):
         super().__init__(command[0], command[1:], cwd)
         self.label = name
 
+    def _select_requested_model(self, session, request, requested):
+        # ACP agents such as agy expose a base model plus a separate thought_level option;
+        # LiteLLM model names use the combined `<base>-<level>` form.
+        option = self._model_option(session)
+        offered = {item.get('value') for item in option.get('options', []) if isinstance(item, dict)}
+        base, level = requested, None
+        if requested not in offered:
+            for candidate in ('low', 'medium', 'high', 'xhigh'):
+                suffix = f'-{candidate}'
+                if requested.endswith(suffix) and requested[:-len(suffix)] in offered:
+                    base, level = requested[:-len(suffix)], candidate
+                    break
+        super()._select_requested_model(session, request, base)
+        if level is None:
+            return
+        thought = next((item for item in session.get('configOptions', [])
+                        if isinstance(item, dict) and item.get('id') == 'thought_level'), {})
+        levels = {item.get('value') for item in thought.get('options', []) if isinstance(item, dict)}
+        if level not in levels:
+            raise RuntimeError(f'{self.label} does not offer thought_level {level!r} for {base!r}')
+        if thought.get('currentValue') != level:
+            selected = request('session/set_config_option', {
+                'sessionId': session['sessionId'], 'configId': thought.get('id') or 'thought_level', 'value': level,
+            })
+            current = next((item for item in (selected or {}).get('configOptions', [])
+                            if isinstance(item, dict) and item.get('id') == 'thought_level'), {})
+            if current and current.get('currentValue') != level:
+                raise RuntimeError(f'{self.label} did not confirm thought_level {level!r}')
+
     def _create_chat_completion(self, *, model, messages, tools, stream, timeout, **_):
         if tools:
             raise Unsupported(f'{self.label} runs its own tools; caller tools are not supported')
-        prompt = render_prompt(messages)
+        prompt = render_blocks(messages)
         deadline = monotonic() + timeout
 
         def run(sink):
@@ -157,7 +187,7 @@ class AgentClient(AcpProcess):
                 self._select_requested_model(session, request, model)
                 text = [] if sink is None else live_stream.StreamText(sink)
                 result = request('session/prompt', {
-                    'sessionId': session['sessionId'], 'prompt': [{'type': 'text', 'text': prompt}],
+                    'sessionId': session['sessionId'], 'prompt': prompt,
                 }, text_parts=text)
             finally:
                 worker.close()
@@ -180,7 +210,93 @@ def acp_backend(name, options):
     return AgentClient(name, options['command'], options.get('cwd'))
 
 
-DRIVERS = {'vibe': vibe_backend, 'acp': acp_backend, 'chatgpt': lambda name, options: ChatGPTClient(options['auth_command'])}
+def jsonable(value):
+    """The plugin hands back objects with attributes, LiteLLM wants plain JSON."""
+    if isinstance(value, dict):
+        return {key: jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [jsonable(item) for item in value]
+    if hasattr(value, '__dict__'):
+        return {key: jsonable(item) for key, item in vars(value).items()}
+    return value
+
+
+class ClaudeClient:
+    """Chat through the Claude Code subscription, with the client from Nous's official Hermes plugin.
+
+    Images must be base64 data URLs: the plugin turns anything else into a text note.
+    The host owns the tools and the history, so Claude Code runs only the model.
+    """
+    routes = frozenset()
+
+    def __init__(self, plugin, command):
+        self.plugin, self.command = Path(plugin), Path(command)
+        self.transport = self.client = None
+
+    def connect(self):
+        if self.transport is not None:
+            return self.client
+        if not self.plugin.is_dir():
+            raise RuntimeError(f'Claude plugin not found at {self.plugin}')
+        # Loaded on first use: a broken plugin must not stop the Vibe backend from starting.
+        module = '_acp_proxy_claude_plugin'
+        if module not in sys.modules:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location(
+                module, self.plugin / 'directsdk.py', submodule_search_locations=[str(self.plugin)])
+            package = importlib.util.module_from_spec(spec)
+            sys.modules[module] = package
+            try:
+                spec.loader.exec_module(package)
+            except BaseException:
+                del sys.modules[module]
+                raise
+        self.transport = sys.modules[module]
+        # The plugin looks claude up on PATH; point that at the one this backend was configured with.
+        self.transport.resolve_claude = lambda command, *_args, **_kwargs: [str(self.command), *command[1:]]
+        self.client = self.transport.Client(timeout=TIMEOUT)
+        return self.client
+
+    def _create_chat_completion(self, *, model, messages, tools=None, tool_choice=None, stream=False,
+                                max_tokens=None, **options):
+        client = self.connect()
+        if any(
+                isinstance(row.get('content'), list)
+                and any(part.get('type') == 'image_url'
+                        and not str(part.get('image_url', {}).get('url', '')).startswith('data:image/')
+                        for part in row['content'])
+                for row in messages):
+            raise Unsupported('images must be sent as base64 data URLs, not links')
+        effort = (options.get('reasoning_effort') or '').strip().lower()
+        kwargs = {
+            'model': model, 'messages': [row for row in messages if row.get('role') != 'developer'],
+            'stream': stream, 'tools': tools, 'tool_choice': tool_choice, 'max_tokens': max_tokens,
+            'temperature': options.get('temperature'),
+        }
+        if effort:
+            kwargs['extra_body'] = {'reasoning': {'effort': effort}}
+        result = client.create(**{key: value for key, value in kwargs.items() if value is not None})
+        if not stream:
+            return jsonable(result) | {'object': 'chat.completion'}
+        return self.events(result)
+
+    @staticmethod
+    def events(result):
+        """Pass on the plugin's chunks; they already carry usage on the last one."""
+        try:
+            for chunk in result:
+                payload = jsonable(chunk)
+                payload.setdefault('object', 'chat.completion.chunk')
+                yield payload
+        finally:
+            result.close()
+
+    def relay(self, route, body, content_type):
+        raise Unsupported(f'Claude subscription has no {route}')
+
+
+DRIVERS = {'vibe': vibe_backend, 'acp': acp_backend, 'chatgpt': lambda name, options: ChatGPTClient(options['auth_command']),
+           'claude': lambda name, options: ClaudeClient(options['plugin'], options['command'])}
 
 
 def load_backends(config):
@@ -193,18 +309,32 @@ def load_backends(config):
     return backends
 
 
-def message_text(content):
-    if isinstance(content, list):
-        if any(part.get('type') != 'text' for part in content):
-            raise Unsupported('only text messages are supported')
-        return '\n'.join(part['text'] for part in content)
-    return content or ''
+def image_block(part):
+    """An OpenAI image_url part as an ACP image block; links are refused, the agent would not fetch them."""
+    url = part.get('image_url')
+    url = url.get('url') if isinstance(url, dict) else url
+    header, _, data = str(url or '').partition(',')
+    if not header.startswith('data:image/') or not header.endswith(';base64') or not data:
+        raise Unsupported('images must be sent as base64 data URLs, not links')
+    return {'type': 'image', 'data': data, 'mimeType': header[len('data:'):-len(';base64')]}
 
 
-def render_prompt(messages):
-    if len(messages) == 1:
-        return message_text(messages[0].get('content'))
-    return '\n\n'.join(f"{row['role'].capitalize()}:\n{message_text(row.get('content'))}" for row in messages)
+def render_blocks(messages):
+    """ACP prompt blocks: a lone message as is, a history as "Role:" turns, images kept in place."""
+    blocks = []
+    for number, row in enumerate(messages):
+        content = row.get('content')
+        parts = content if isinstance(content, list) else [{'type': 'text', 'text': content or ''}]
+        if len(messages) > 1:
+            blocks.append({'type': 'text', 'text': ('\n\n' if number else '') + f"{row['role'].capitalize()}:\n"})
+        for part in parts:
+            if part.get('type') == 'text':
+                blocks.append({'type': 'text', 'text': part['text']})
+            elif part.get('type') == 'image_url':
+                blocks.append(image_block(part))
+            else:
+                raise Unsupported('only text and image messages are supported')
+    return blocks
 
 
 def plain_message(row):
@@ -226,6 +356,8 @@ def request_args(body):
     if (body.get('n') or 1) != 1 or body.get('stop') or (body.get('response_format') or {}).get('type', 'text') != 'text':
         raise ValueError('n, stop and response_format are not supported')
     args = {key: body.get(key) for key in FORWARDED}
+    if body.get('reasoning_effort'):
+        args['reasoning_effort'] = body['reasoning_effort']
     return args | {'messages': [plain_message(row) for row in body['messages']], 'stream': bool(body.get('stream'))}
 
 
@@ -263,7 +395,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(401, failure(PermissionError('invalid bearer token')))
         name, _, route = self.path.lstrip('/').partition('/')
         client, slots = self.backends.get(name, (None, None))
-        chat = route == 'v1/chat/completions' and isinstance(client, AcpProcess)
+        chat = route == 'v1/chat/completions' and hasattr(client, '_create_chat_completion')
         if not chat and route not in getattr(client, 'routes', ()):
             return self.reply(404, failure(LookupError(f'unknown route {self.path}')))
         body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
@@ -295,7 +427,9 @@ class Handler(BaseHTTPRequestHandler):
             result = client._create_chat_completion(**args, timeout=TIMEOUT)
             first = next(result) if args['stream'] else None
         except Exception as exc:  # Before any byte is sent, so LiteLLM can still fall back.
-            status = 400 if isinstance(exc, Unsupported) else 504 if isinstance(exc, TimeoutError) else 502
+            # The vendor's own status (401 signed out, 429 rate limit) reaches LiteLLM unchanged.
+            status = 400 if isinstance(exc, Unsupported) else 504 if isinstance(exc, TimeoutError) else (
+                getattr(exc, 'status_code', None) or 502)
             return self.reply(status, failure(exc))
         if not args['stream']:
             payload = envelope | {'object': 'chat.completion'} | encode(result)
