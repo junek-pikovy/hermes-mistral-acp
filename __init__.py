@@ -19,7 +19,10 @@ def _load_sibling(name):
     return module
 
 
-class VibeTransport(ACPClient):
+_native = _load_sibling('native_provider')
+
+
+class VibeTransport(_native.ModelSelection, ACPClient):
     default_command = str(Path(__file__).with_name('vibe-acp-local').resolve())
     default_args = ('--hermes-native',)
     marker_base_url = 'process://mistral-vibe-native'
@@ -34,29 +37,8 @@ class VibeTransport(ACPClient):
             stream.attach(process.terminate)
         return process
 
-    @staticmethod
-    def _model_option(result):
-        return next((item for item in (result or {}).get('configOptions', [])
-                     if isinstance(item, dict) and 'model' in (item.get('id'), item.get('category'))), {})
-
-    def _select_requested_model(self, session, request, requested):
-        if not requested:
-            return
-        option = self._model_option(session)
-        offered = {item.get('value') for item in option.get('options', [])
-                   if isinstance(item, dict) and not self.model_entry_disabled(item)}
-        if requested not in offered:
-            raise RuntimeError(f'Vibe does not offer {requested!r} in this session. Check your Vibe model configuration.')
-        if option.get('currentValue') != requested:
-            selection = request('session/set_config_option', {
-                'sessionId': session['sessionId'], 'configId': option.get('id') or 'model', 'value': requested,
-            })
-            if self._model_option(selection).get('currentValue') != requested:
-                raise RuntimeError(f'Vibe did not confirm model {requested!r}')
-
 
 _STREAM = ContextVar('mistral_acp_stream', default=None)
-_native = _load_sibling('native_provider')
 _client = _native.client_class(VibeTransport, _STREAM, _load_sibling('live_stream'), _load_sibling('warm_session'))
 
 

@@ -99,7 +99,8 @@ class Worker:
                     envelope = msg.get('params') or {}
                     update = envelope.get('update') or {}
                     kind = update.get('sessionUpdate')
-                    text = (update.get('content') or {}).get('text')
+                    content = update.get('content')
+                    text = content.get('text') if isinstance(content, dict) else None
                     if (envelope.get('sessionId') == params.get('sessionId') and isinstance(text, str)
                             and text and kind in ('agent_message_chunk', 'agent_thought_chunk')):
                         if stall_seconds:

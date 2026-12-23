@@ -9,6 +9,20 @@ import sys
 SUPPORTED_VERSION = "3.2.7"
 
 
+def print_auth():
+    """Print the sign-in's request headers as JSON; acp_openai_proxy.py uses them for Mistral's other endpoints."""
+    import asyncio
+    import json
+
+    from vibe.core.platform_auth import PlatformCredentialRequired
+    from vibe.core.platform_auth._mistral import default_platform_credentials, resolve_snapshot
+
+    snapshot = asyncio.run(resolve_snapshot(default_platform_credentials("MISTRAL_API_KEY"), "https://api.mistral.ai"))
+    if isinstance(snapshot, PlatformCredentialRequired):
+        raise SystemExit(f"Mistral Vibe sign-in required ({snapshot.reason}): run vibe --setup")
+    print(json.dumps(dict(snapshot.headers)))
+
+
 def main():
     installed = version("mistral-vibe")
     if installed != SUPPORTED_VERSION:
@@ -23,6 +37,8 @@ def main():
     os.environ.pop("MISTRAL_API_KEY", None)
     os.environ.pop("DEBUG_MODE", None)
     os.environ["VIBE_ENABLE_TELEMETRY"] = "false"
+    if "--print-auth" in sys.argv[1:]:
+        return print_auth()
     from vibe.acp.entrypoint import main as vibe_main
 
     # Vibe 3.x selects the "model" config option per session natively.

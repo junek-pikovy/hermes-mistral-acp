@@ -92,7 +92,28 @@ def _pool_home():
     return home
 
 
-def client_class(base, stream_context, live, warm=None):
+class ModelSelection:
+    @staticmethod
+    def _model_option(result):
+        return next((item for item in (result or {}).get('configOptions', [])
+                     if isinstance(item, dict) and 'model' in (item.get('id'), item.get('category'))), {})
+
+    def _select_requested_model(self, session, request, requested):
+        if not requested:
+            return
+        option = self._model_option(session)
+        offered = {item.get('value') for item in option.get('options', []) if isinstance(item, dict)}
+        if requested not in offered:
+            raise RuntimeError(f'{self.label} does not offer {requested!r} in this session. Check its model configuration.')
+        if option.get('currentValue') != requested:
+            selection = request('session/set_config_option', {
+                'sessionId': session['sessionId'], 'configId': option.get('id') or 'model', 'value': requested,
+            })
+            if self._model_option(selection).get('currentValue') != requested:
+                raise RuntimeError(f'{self.label} did not confirm model {requested!r}')
+
+
+def client_class(base, stream_context, live, warm=None, pool_home=_pool_home):
     class NativeVibeClient(base):
         marker_base_url = "process://mistral-vibe-native"
         default_args = ("--hermes-native",)
@@ -123,7 +144,7 @@ def client_class(base, stream_context, live, warm=None):
                 return response_from_wire(result, stream=stream)
 
             def complete(sink):
-                home = _pool_home() if warm is not None else None
+                home = pool_home() if warm is not None else None
                 if warm is not None and home is None:
                     raise RuntimeError('Mistral Vibe ACP is available only in the local launch profile')
                 if warm is not None:
