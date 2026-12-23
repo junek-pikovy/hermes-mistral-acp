@@ -1,11 +1,15 @@
 """Opt-in structured completion on the already-authenticated Vibe 3.x ACP session."""
 import asyncio
+import base64
+import binascii
 import json
 from uuid import uuid4
 from weakref import WeakSet
 
 METHOD = "hermes/v1/complete"
 IDLE_SECONDS = 35.0  # Bound silent vendor retries; streamed progress has a fresh window.
+# Vibe 3.2.7 predates Mistral 5 Flash; its API controls sampling per reasoning effort.
+_SAMPLING_CONTROLLED_MODELS = {"mistral-5-flash", "mistral-5-0-flash"}
 
 
 def file_result_for_model(raw):
@@ -44,6 +48,64 @@ def _text(content):
     return content or ""
 
 
+def _has_image(content):
+    return isinstance(content, list) and any(
+        isinstance(part, dict) and part.get("type") in {"image", "image_url"} for part in content
+    )
+
+
+def _image_block(part):
+    from mistralai_vibe_local_harness import protocol as p
+
+    if part.get("type") == "image":
+        data = part.get("data")
+        mime_type = part.get("mime_type") or part.get("mimeType")
+    else:
+        image_url = part.get("image_url")
+        if isinstance(image_url, dict):
+            image_url = image_url.get("url")
+        if not isinstance(image_url, str) or not image_url.startswith("data:"):
+            raise ValueError("Invalid image input: expected a base64 data URL, otherwise text messages only")
+        header, separator, data = image_url.partition(",")
+        if not separator or not header.endswith(";base64"):
+            raise ValueError("Vibe image input requires a base64 data URL")
+        mime_type = header[len("data:"):-len(";base64")]
+    if not isinstance(data, str) or not data:
+        raise ValueError("Image data is empty")
+    if not isinstance(mime_type, str) or not mime_type.startswith("image/"):
+        raise ValueError("Invalid image MIME type")
+    try:
+        base64.b64decode(data, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("Invalid base64 image data") from exc
+    return p.RustImageContentBlock(data=data, mime_type=mime_type)
+
+
+def _message_content(content):
+    from mistralai_vibe_local_harness import protocol as p
+
+    if not _has_image(content):
+        return [p.RustTextContentBlock(text=_text(content))]
+    if not isinstance(content, list):
+        raise ValueError("Invalid message content")
+    blocks = []
+    for part in content:
+        if not isinstance(part, dict):
+            raise ValueError("Invalid message content part")
+        kind = part.get("type")
+        if kind == "text":
+            text = part.get("text")
+            if not isinstance(text, str):
+                raise ValueError("Invalid text content")
+            if text:
+                blocks.append(p.RustTextContentBlock(text=text))
+        elif kind in {"image", "image_url"}:
+            blocks.append(_image_block(part))
+        else:
+            raise ValueError(f"Unsupported message content type {kind!r}")
+    return blocks or [p.RustTextContentBlock(text="")]
+
+
 def prepare_messages(rows):
     from mistralai_vibe_local_harness import protocol as p
 
@@ -55,7 +117,7 @@ def prepare_messages(rows):
             if text := _text(row.get("content")):
                 messages.append(p.RustSystemMessage(content=[p.RustTextContentBlock(text=text)]))
         elif role == "user":
-            messages.append(p.RustUserMessage(content=[p.RustTextContentBlock(text=_text(row.get("content")))]))
+            messages.append(p.RustUserMessage(content=_message_content(row.get("content"))))
         elif role == "assistant":
             parts = []
             if reasoning := row.get("reasoning_content") or row.get("reasoning"):
@@ -80,7 +142,7 @@ def prepare_messages(rows):
                 content = file_result_for_model(content)
             messages.append(p.RustToolMessage(
                 tool_call_id=row["tool_call_id"], name=name, outcome="success",
-                content=[p.RustTextContentBlock(text=_text(content))],
+                content=_message_content(content),
             ))
         else:
             raise ValueError(f"Unsupported message role {role!r}")
@@ -226,7 +288,9 @@ def install(agent_class):
             top_p=model.top_p if temperature is None else (1.0 if temperature == 0 else None),
             thinking=profile_thinking(compiled),
             reasoning=compiled.profile.format.reasoning,
-            picks_own_sampling=compiled.profile.format.picks_own_sampling,
+            picks_own_sampling=(
+                compiled.profile.format.picks_own_sampling or model.name in _SAMPLING_CONTROLLED_MODELS
+            ),
             request_thinking=None,
             max_output_tokens=model.max_output_tokens,
             pricing=None,
