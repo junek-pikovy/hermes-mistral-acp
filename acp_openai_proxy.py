@@ -167,9 +167,11 @@ class AgentClient(AcpProcess):
             if current and current.get('currentValue') != level:
                 raise RuntimeError(f'{self.label} did not confirm thought_level {level!r}')
 
-    def _create_chat_completion(self, *, model, messages, tools, stream, timeout, **_):
+    def _create_chat_completion(self, *, model, messages, tools, stream, timeout, response_format=None, **_):
         if tools:
             raise Unsupported(f'{self.label} runs its own tools; caller tools are not supported')
+        if response_format:
+            raise Unsupported(f'{self.label} does not support response_format')
         prompt = render_blocks(messages)
         deadline = monotonic() + timeout
 
@@ -253,7 +255,10 @@ class ClaudeClient:
                 raise
         self.transport = sys.modules[module]
         # The plugin looks claude up on PATH; point that at the one this backend was configured with.
-        self.transport.resolve_claude = lambda command, *_args, **_kwargs: [str(self.command), *command[1:]]
+        # Since 0.5.11 it passes None for its default command and appends its own arguments.
+        self.transport.resolve_claude = lambda command, *_args, **_kwargs: [str(self.command), *(command or ())[1:]]
+        # The backend's `workers` is the only limit; the plugin's own default would queue every call past 4.
+        self.transport.max_concurrent = lambda: sys.maxsize
         self.client = self.transport.Client(timeout=TIMEOUT)
         return self.client
 
@@ -271,7 +276,7 @@ class ClaudeClient:
         kwargs = {
             'model': model, 'messages': [row for row in messages if row.get('role') != 'developer'],
             'stream': stream, 'tools': tools, 'tool_choice': tool_choice, 'max_tokens': max_tokens,
-            'temperature': options.get('temperature'),
+            'temperature': options.get('temperature'), 'response_format': options.get('response_format'),
         }
         if effort:
             kwargs['extra_body'] = {'reasoning': {'effort': effort}}
@@ -304,8 +309,8 @@ def load_backends(config):
     for name, options in config.items():
         if options.get('driver') not in DRIVERS:
             raise SystemExit(f"[{name}] driver must be one of {', '.join(DRIVERS)}")
-        # Same limit as warm_session.Pool; a full backend answers 429 at once so LiteLLM can fall back.
-        backends[name] = (DRIVERS[options['driver']](name, options), BoundedSemaphore(4))
+        # A full backend answers 429 at once so LiteLLM can fall back.
+        backends[name] = (DRIVERS[options['driver']](name, options), BoundedSemaphore(options.get('workers', 4)))
     return backends
 
 
@@ -353,11 +358,13 @@ def request_args(body):
     if not isinstance(body.get('messages'), list) or not body['messages']:
         raise ValueError('messages is required')
     # Refuse what would silently change the answer; plain sampling hints are ignored.
-    if (body.get('n') or 1) != 1 or body.get('stop') or (body.get('response_format') or {}).get('type', 'text') != 'text':
-        raise ValueError('n, stop and response_format are not supported')
+    if (body.get('n') or 1) != 1 or body.get('stop'):
+        raise ValueError('n and stop are not supported')
     args = {key: body.get(key) for key in FORWARDED}
     if body.get('reasoning_effort'):
         args['reasoning_effort'] = body['reasoning_effort']
+    if (body.get('response_format') or {}).get('type', 'text') != 'text':
+        args['response_format'] = body['response_format']
     return args | {'messages': [plain_message(row) for row in body['messages']], 'stream': bool(body.get('stream'))}
 
 
@@ -456,7 +463,11 @@ def main():
     Handler.token = (CONFIG / 'token').read_text().strip()
     if not Handler.token:
         raise SystemExit(f"{CONFIG / 'token'} is empty")
-    Handler.backends = load_backends(tomllib.loads((CONFIG / 'backends.toml').read_text()))
+    config = tomllib.loads((CONFIG / 'backends.toml').read_text())
+    Handler.backends = load_backends(config)
+    # The shared Vibe pool has its own limit of 4; it must admit every worker the backends allow.
+    warm_session.POOL.active = BoundedSemaphore(
+        sum(options.get('workers', 4) for options in config.values() if options['driver'] == 'vibe') or 4)
     WORKSPACE.mkdir(parents=True, exist_ok=True)
     # A Vibe worker holds about 240 MB and starts in 3 s: keep two spares for five minutes, not four for an hour.
     warm_session.POOL.limit, warm_session.POOL.idle_seconds = 2, 300

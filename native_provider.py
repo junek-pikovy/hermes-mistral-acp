@@ -138,6 +138,10 @@ def client_class(base, stream_context, live, warm=None, pool_home=_pool_home):
                     payload["temperature"] = options["temperature"]
                 if (limit := options.get("max_tokens") or options.get("max_completion_tokens")) is not None:
                     payload["maxTokens"] = limit
+                if options.get("reasoning_effort"):
+                    payload["reasoningEffort"] = options["reasoning_effort"]
+                if options.get("response_format"):
+                    payload["responseFormat"] = options["response_format"]
                 result = request(METHOD, payload, text_parts=live.StreamText(sink) if sink is not None else None)
                 if requested and result.get("model") != requested:
                     raise RuntimeError("Vibe ACP answered with a different model than requested")

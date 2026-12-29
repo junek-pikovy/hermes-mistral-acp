@@ -280,6 +280,7 @@ class ProxyTest(unittest.TestCase):
         path = '/vibe/v1/chat/completions'
         valid = {'model': 'm2', 'messages': [{'role': 'user', 'content': 'hi'}]}
         self.assertEqual(self.ask('agent', tools=TOOLS)[0], 400)
+        self.assertEqual(self.ask('agent', response_format={'type': 'json_object'})[0], 400)
         self.assertEqual(self.post(path, valid, token='wrong')[0], 401)
         self.assertEqual(self.post('/nope/v1/chat/completions', valid)[0], 404)
         for body in ('{', {}, valid | {'stop': ['a']}):

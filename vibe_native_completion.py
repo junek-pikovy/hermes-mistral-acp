@@ -3,13 +3,22 @@ import asyncio
 import base64
 import binascii
 import json
+from contextvars import ContextVar
 from uuid import uuid4
 from weakref import WeakSet
 
 METHOD = "hermes/v1/complete"
 IDLE_SECONDS = 35.0  # Bound silent vendor retries; streamed progress has a fresh window.
+HEARTBEAT_SECONDS = 5.0  # Non-streamed calls report progress this often.
 # Vibe 3.2.7 predates Mistral 5 Flash; its API controls sampling per reasoning effort.
 _SAMPLING_CONTROLLED_MODELS = {"mistral-5-flash", "mistral-5-0-flash"}
+
+
+def requested_effort(effort, support):
+    """The caller's effort, only for a model whose levels Vibe knows: others (Mistral 5) reject some with HTTP 400."""
+    if not effort or support is None:
+        return None
+    return "lowest" if effort in ("none", "minimal") else effort
 
 
 def file_result_for_model(raw):
@@ -211,6 +220,7 @@ def install(agent_class):
     import pydantic
     from acp.schema import AgentMessageChunk, AgentThoughtChunk, TextContentBlock
     from mistralai_vibe_local_harness.vibe import LocalModelRoute, LocalRuntimeAdapterConfig, ProviderAuthRequired
+    from mistralai_vibe_local_harness.vibe.adapters import mistral as mistral_adapter
     from mistralai_vibe_local_harness.vibe.adapters._tool_call_finish import MalformedToolCalls
     from mistralai_vibe_local_harness.vibe.adapters.mistral import execute_mistral_completion
     from vibe.acp.exceptions import InvalidRequestError
@@ -225,11 +235,18 @@ def install(agent_class):
     adapters = WeakSet()
     original_init = UnifiedHarnessBackendAdapter.__init__
     original_extension = agent_class.ext_method
+    original_sampling = mistral_adapter._sampling
+    response_format = ContextVar("response_format", default=None)
     sign_in_error = "Hermes native completion requires Vibe's standard Mistral sign-in"
 
     def register(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
         adapters.add(self)
+
+    def sampling(route):
+        # Vibe has no response_format; its adapter spreads this dict into the Mistral SDK request.
+        wanted = response_format.get()
+        return original_sampling(route) | ({"response_format": wanted} if wanted else {})
 
     def adapter_for(session_id):
         for adapter in list(adapters):
@@ -291,7 +308,7 @@ def install(agent_class):
             picks_own_sampling=(
                 compiled.profile.format.picks_own_sampling or model.name in _SAMPLING_CONTROLLED_MODELS
             ),
-            request_thinking=None,
+            request_thinking=requested_effort(params.get("reasoningEffort"), compiled.profile.format.reasoning),
             max_output_tokens=model.max_output_tokens,
             pricing=None,
         )
@@ -301,12 +318,24 @@ def install(agent_class):
         metadata["message_id"] = str(uuid4())
         stream = params.get("stream")
         message_id = str(uuid4())
+        response_format.set(params.get("responseFormat"))
 
         try:
             async with asyncio.timeout(IDLE_SECONDS) as watchdog:
+                last_beat = 0.0
+
                 async def on_delta(delta):
-                    watchdog.reschedule(asyncio.get_running_loop().time() + IDLE_SECONDS)
+                    nonlocal last_beat
+                    now = asyncio.get_running_loop().time()
+                    watchdog.reschedule(now + IDLE_SECONDS)
                     if not stream:
+                        # The caller's stall watchdog counts only session updates: without one, any
+                        # non-streamed reply longer than its window is cut off while the model still writes.
+                        if now - last_beat >= HEARTBEAT_SECONDS:
+                            last_beat = now
+                            await self.client.session_update(session_id=session.id, update=AgentThoughtChunk(
+                                session_update="agent_thought_chunk", message_id=message_id,
+                                content=TextContentBlock(type="text", text="inference in progress")))
                         return
                     if delta.text:
                         update = AgentMessageChunk(
@@ -346,6 +375,7 @@ def install(agent_class):
         # All MCP processes and tools for this chat belong to Hermes instead.
         return {}
 
+    mistral_adapter._sampling = sampling
     UnifiedHarnessBackendAdapter.__init__ = register
     MCPRegistry.get_tools_async = no_vibe_mcp_tools
     agent_class.ext_method = extension
