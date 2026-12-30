@@ -465,12 +465,13 @@ def main():
         raise SystemExit(f"{CONFIG / 'token'} is empty")
     config = tomllib.loads((CONFIG / 'backends.toml').read_text())
     Handler.backends = load_backends(config)
-    # The shared Vibe pool has its own limit of 4; it must admit every worker the backends allow.
-    warm_session.POOL.active = BoundedSemaphore(
-        sum(options.get('workers', 4) for options in config.values() if options['driver'] == 'vibe') or 4)
+    vibe_workers = sum(options.get('workers', 4) for options in config.values() if options['driver'] == 'vibe') or 4
+    warm_session.POOL.active = BoundedSemaphore(vibe_workers)
     WORKSPACE.mkdir(parents=True, exist_ok=True)
-    # A Vibe worker holds about 240 MB and starts in 3 s: keep two spares for five minutes, not four for an hour.
-    warm_session.POOL.limit, warm_session.POOL.idle_seconds = 2, 300
+    # Keep six warm workers (about 1.5 GB); active concurrency still follows
+    # backends.toml. Cold workers start in about 3 s and dominate first-token latency.
+    warm_session.POOL.limit = min(vibe_workers, 6)
+    warm_session.POOL.idle_seconds = 3600
     ThreadingHTTPServer(ADDRESS, Handler).serve_forever()
 
 

@@ -93,6 +93,30 @@ class PoolTest(unittest.TestCase):
         with self.pool.lease(('b', 'model'), Worker, monotonic() + 1, None) as c:
             self.assertNotIn(c, (a, b))
 
+    def test_same_key_keeps_multiple_warm_workers(self):
+        with self.pool.lease('shared', Worker, monotonic() + 1, None) as a:
+            with self.pool.lease('shared', Worker, monotonic() + 1, None) as b:
+                self.assertIsNot(a, b)
+            self.assertEqual(len(self.pool.idle['shared']), 1)
+        self.assertEqual(len(self.pool.idle['shared']), 2)
+        self.assertEqual(self.pool.idle_count, 2)
+        with self.pool.lease('shared', Worker, monotonic() + 1, None) as warm_a:
+            with self.pool.lease('shared', Worker, monotonic() + 1, None) as warm_b:
+                self.assertIsNot(warm_a, warm_b)
+                self.assertIn(warm_a, (a, b))
+                self.assertIn(warm_b, (a, b))
+
+    def test_idle_limit_evicts_one_worker_not_the_whole_key(self):
+        with self.pool.lease('shared', Worker, monotonic() + 1, None) as a:
+            with self.pool.lease('shared', Worker, monotonic() + 1, None) as b:
+                pass
+        with self.pool.lease('other', Worker, monotonic() + 1, None) as c:
+            pass
+        self.assertEqual(self.pool.idle_count, 2)
+        self.assertTrue(b.closed)
+        self.assertFalse(a.closed)
+        self.assertFalse(c.closed)
+
     def test_failed_or_cancelled_lease_is_not_reused(self):
         failed = Worker()
         with self.assertRaisesRegex(RuntimeError, 'broken'):

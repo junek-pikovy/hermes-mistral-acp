@@ -119,7 +119,8 @@ class Worker:
 
 class Pool:
     def __init__(self, *, limit=4, idle_seconds=3600):
-        self.idle = OrderedDict()
+        self.idle = OrderedDict()  # key -> list of idle workers; one key can have several
+        self.idle_count = 0
         self.lock = Lock()
         self.active = BoundedSemaphore(limit)
         self.limit = limit
@@ -127,22 +128,34 @@ class Pool:
 
     def _expire(self, key, worker, timer):
         with self.lock:
-            if self.idle.get(key) is not worker or worker.idle_timer is not timer:
+            workers = self.idle.get(key)
+            if not workers or worker not in workers or worker.idle_timer is not timer:
                 return
-            self.idle.pop(key)
+            workers.remove(worker)
+            if not workers:
+                del self.idle[key]
+            self.idle_count -= 1
         worker.close()
 
     def _stash(self, key, worker):
         previous = []
         with self.lock:
-            if key in self.idle:
-                previous.append(self.idle.pop(key))
-            if len(self.idle) >= self.limit:
-                previous.append(self.idle.popitem(last=False)[1])
+            self.idle.setdefault(key, []).append(worker)
+            self.idle_count += 1
+            worker.idle_since = monotonic()
+            while self.idle_count > self.limit:
+                oldest_key, oldest = min(
+                    ((k, w) for k, group in self.idle.items() for w in group),
+                    key=lambda item: item[1].idle_since)
+                group = self.idle[oldest_key]
+                group.remove(oldest)
+                if not group:
+                    del self.idle[oldest_key]
+                self.idle_count -= 1
+                previous.append(oldest)
             timer = Timer(self.idle_seconds, lambda: self._expire(key, worker, timer))
             timer.daemon = True
             worker.idle_timer = timer
-            self.idle[key] = worker
             timer.start()
         for stale in previous:
             stale.idle_timer.cancel()
@@ -157,9 +170,15 @@ class Pool:
         started = monotonic()
         try:
             with self.lock:
-                worker = self.idle.pop(key, None)
-                if worker is not None:
+                workers = self.idle.get(key)
+                if workers:
+                    worker = workers.pop()
+                    if not workers:
+                        del self.idle[key]
+                    self.idle_count -= 1
                     worker.idle_timer.cancel()
+                else:
+                    worker = None
             if worker is not None and worker.proc.poll() is not None:
                 worker.close()
                 worker = None
@@ -195,8 +214,9 @@ class Pool:
 
     def close(self):
         with self.lock:
-            workers = list(self.idle.values())
+            workers = [worker for group in self.idle.values() for worker in group]
             self.idle.clear()
+            self.idle_count = 0
         for worker in workers:
             worker.idle_timer.cancel()
             worker.close()
